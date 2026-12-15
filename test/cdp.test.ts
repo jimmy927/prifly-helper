@@ -320,6 +320,34 @@ describe("another extension's frame", () => {
     expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
   });
 
+  test("a frame put back while Chrome checks is found after the attach: detached again, never left half attached", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager"]);
+    ctx.chrome.frameComesBack.set(20, Infinity);
+    ctx.chrome.acceptDespiteFrames.set(20, Infinity);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    await ctx.clock.advance(1_000);
+    expect(resultOf(ctx, "a1")).toMatchObject({
+      ok: false,
+      error: { kind: "refused", message: REFUSAL, extensionIds: ["manager"] },
+    });
+    expect(ctx.chrome.debugged.has(20)).toBe(false);
+    expect(ctx.chrome.removedFrameCalls).toBe(5);
+  });
+
+  test("a frame put back once while Chrome checks: the second round attaches cleanly", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager"]);
+    ctx.chrome.frameComesBack.set(20, 1);
+    ctx.chrome.acceptDespiteFrames.set(20, 1);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    await ctx.clock.advance(100);
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { removedFrames: ["manager"] } });
+    expect(ctx.chrome.debugged.has(20)).toBe(true);
+  });
+
   test("a tab without a frame is never altered, and an attached one answers []", async () => {
     const ctx = await welcomed();
     await attached(ctx, 21);

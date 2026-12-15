@@ -152,7 +152,13 @@ export class CdpRelay {
       if (this.epoch !== epoch) throw interrupted();
       try {
         await this.platform.chrome.debuggerAttach(tabId);
-        return [...removed];
+        // A frame put back at once can still be loading when Chrome checks: it accepts the attach
+        // and then fails every command. Look once more (look only) before calling the tab attached.
+        const back = await this.platform.chrome.foreignFrames(tabId).catch(() => []);
+        if (back.length === 0) return [...removed];
+        for (const id of back) removed.add(id);
+        await this.platform.chrome.debuggerDetach(tabId).catch(() => undefined);
+        refusal = firstRefusal;
       } catch (error) {
         refusal = messageOf(error);
         if (!isForeignFrameRefusal(error)) throw new CommandError("refused", refusal, ids());

@@ -177,6 +177,8 @@ export class FakeChrome implements ChromeApi {
   foreignFrameIds = new Map<number, string[]>();
   /** How many times a removed frame is put back at once (Infinity: always). */
   frameComesBack = new Map<number, number>();
+  /** How many attaches Chrome accepts although a frame was put back (it is still loading), per tab. */
+  acceptDespiteFrames = new Map<number, number>();
   /** Tabs where no script can run. */
   scriptsBlocked = new Set<number>();
   removedFrameCalls = 0;
@@ -254,6 +256,12 @@ export class FakeChrome implements ChromeApi {
     const tab = this.tabs.find((each) => each.id === tabId);
     if (tab === undefined) throw new Error(`No tab with id: ${tabId}.`);
     if (tab.url.startsWith("chrome://")) throw new Error(`Cannot access a chrome:// URL`);
+    const lenient = this.acceptDespiteFrames.get(tabId) ?? 0;
+    if (lenient > 0 && this.removedFrameCalls > 0 && (this.foreignFrameIds.get(tabId)?.length ?? 0) > 0) {
+      this.acceptDespiteFrames.set(tabId, lenient - 1);
+      this.debugged.add(tabId);
+      return;
+    }
     if (tab.url.startsWith("chrome-extension://") || (this.foreignFrameIds.get(tabId)?.length ?? 0) > 0) {
       throw new Error("Cannot access a chrome-extension:// URL of different extension");
     }
