@@ -179,6 +179,10 @@ export class FakeChrome implements ChromeApi {
   frameComesBack = new Map<number, number>();
   /** How many attaches Chrome accepts although a frame was put back (it is still loading), per tab. */
   acceptDespiteFrames = new Map<number, number>();
+  /** Tabs whose scripts never answer (a busy page). */
+  hangScripts = new Set<number>();
+  /** Run once at the start of the next `foreignFrames`, to let something happen during a look. */
+  beforeLook: (() => Promise<void>) | null = null;
   /** Tabs where no script can run. */
   scriptsBlocked = new Set<number>();
   removedFrameCalls = 0;
@@ -257,7 +261,7 @@ export class FakeChrome implements ChromeApi {
     if (tab === undefined) throw new Error(`No tab with id: ${tabId}.`);
     if (tab.url.startsWith("chrome://")) throw new Error(`Cannot access a chrome:// URL`);
     const lenient = this.acceptDespiteFrames.get(tabId) ?? 0;
-    if (lenient > 0 && this.removedFrameCalls > 0 && (this.foreignFrameIds.get(tabId)?.length ?? 0) > 0) {
+    if (lenient > 0 && (this.foreignFrameIds.get(tabId)?.length ?? 0) > 0) {
       this.acceptDespiteFrames.set(tabId, lenient - 1);
       this.debugged.add(tabId);
       return;
@@ -307,12 +311,17 @@ export class FakeChrome implements ChromeApi {
   }
 
   async foreignFrames(tabId: number): Promise<string[]> {
+    if (this.hangScripts.has(tabId)) return new Promise<string[]>(() => undefined);
+    const before = this.beforeLook;
+    this.beforeLook = null;
+    if (before !== null) await before();
     if (this.scriptsBlocked.has(tabId)) throw new Error("Cannot access contents of the page.");
     return [...(this.foreignFrameIds.get(tabId) ?? [])];
   }
 
   async removeForeignFrames(tabId: number): Promise<string[]> {
     if (this.gateRemoveFrames !== null) await this.gateRemoveFrames();
+    if (this.hangScripts.has(tabId)) return new Promise<string[]>(() => undefined);
     this.removedFrameCalls++;
     const ids = await this.foreignFrames(tabId);
     const back = this.frameComesBack.get(tabId) ?? 0;

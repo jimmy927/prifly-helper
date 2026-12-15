@@ -33,7 +33,9 @@ export function foreignFramesInPage(ownId: string, remove: boolean): string[] {
           continue;
         }
       }
-      const shadow = chrome.dom.openOrClosedShadowRoot(element as HTMLElement);
+      // The API throws for anything that is not an HTMLElement (svg, math).
+      if (!(element instanceof HTMLElement)) continue;
+      const shadow = chrome.dom.openOrClosedShadowRoot(element);
       if (shadow !== null && shadow !== undefined) walk(shadow);
     }
   };

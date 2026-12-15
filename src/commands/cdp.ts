@@ -30,6 +30,10 @@ export type CdpFrame = HelperCdpEvent | HelperCdpDetached;
 /** Rounds of strip-then-attach before a frame that keeps coming back ends the attach as refused. */
 const MAX_STRIP_ROUNDS = 5;
 const STRIP_PAUSE_MS = 100;
+/** A script in a busy page can be held for ever: every lookup is given this long. */
+const SCRIPT_MS = 1_000;
+const TIMED_OUT = Symbol("timed out");
+const DEFAULT_REFUSAL = `Cannot access a ${FOREIGN_FRAME_REFUSAL}`;
 
 function isForeignFrameRefusal(error: unknown): boolean {
   return messageOf(error).includes(FOREIGN_FRAME_REFUSAL);
@@ -41,6 +45,8 @@ export class CdpRelay {
   private epoch = 0;
   /** A `cdpDetached` still being worked out, per tab: an attach for that tab waits for it to go out. */
   private readonly pendingReports = new Map<number, Promise<void>>();
+  /** Tabs being attached, with the reason Chrome detached them meanwhile (they are not in `attached` yet). */
+  private readonly attempts = new Map<number, { detachedBy: string | null }>();
 
   /** `emit` sends a frame if the socket is open and drops it otherwise: events are never kept for a reconnect. */
   constructor(
@@ -59,8 +65,14 @@ export class CdpRelay {
     });
     platform.chrome.onDebuggerDetach((source, reason) => {
       // Out of the set at once, so a command sent now fails as "not attached", not as a Chrome error.
-      if (source.tabId === undefined || !this.attached.delete(source.tabId)) return;
+      if (source.tabId === undefined) return;
       const tabId = source.tabId;
+      if (!this.attached.delete(tabId)) {
+        // Mid-attach: no frame goes out for an attach that has not been answered; `attach` reads this.
+        const attempt = this.attempts.get(tabId);
+        if (attempt !== undefined) attempt.detachedBy ??= reason;
+        return;
+      }
       if (reason !== "target_closed") {
         this.emit({ type: "cdpDetached", tabId, reason });
         return;
@@ -91,18 +103,41 @@ export class CdpRelay {
   /**
    * Chrome says "target_closed" for a tab that closed and for another extension's iframe that
    * appeared in it. Only a tab that is still open can be the second: then, if such a frame is in it,
-   * the reason is "extension_frame". A lookup that fails reads as the tab being gone.
+   * the reason is "extension_frame". A lookup that fails or hangs gives Chrome's own reason.
    */
   private async detachReason(tabId: number, chromeReason: string): Promise<string> {
-    try {
+    const look = async (): Promise<string> => {
       await this.platform.chrome.tabsGet(tabId);
-      const frames = await this.platform.chrome.foreignFrames(tabId);
-      return frames.length > 0 ? "extension_frame" : chromeReason;
-    } catch {
-      return chromeReason;
-    }
+      return (await this.lookForFrames(tabId)).length > 0 ? "extension_frame" : chromeReason;
+    };
+    const answer = await this.bounded(look()).catch(() => chromeReason);
+    return answer === TIMED_OUT ? chromeReason : answer;
   }
 
+  /** `work`, or `TIMED_OUT` when it has not answered within `SCRIPT_MS` on the platform's clock. */
+  private bounded<T>(work: Promise<T>): Promise<T | typeof TIMED_OUT> {
+    return new Promise((resolve, reject) => {
+      const cancel = this.platform.clock.after(SCRIPT_MS, () => resolve(TIMED_OUT));
+      work.then(
+        (value) => (cancel(), resolve(value)),
+        (error: unknown) => (cancel(), reject(error)),
+      );
+    });
+  }
+
+  /** Other extensions' frames in the tab, look only; a script that fails or hangs sees none. */
+  private async lookForFrames(tabId: number): Promise<string[]> {
+    const found = await this.bounded(this.platform.chrome.foreignFrames(tabId)).catch(() => []);
+    return found === TIMED_OUT ? [] : found;
+  }
+
+  /**
+   * Attach, with strip rounds when another extension's iframe is in the way. Chrome either refuses
+   * ("chrome-extension:// URL of different extension") or accepts while the frame is still loading
+   * and then fails every command, so a fresh attach is always followed by a look (look only). Each
+   * of at most `MAX_STRIP_ROUNDS` rounds removes the iframes and attaches again; nothing is removed
+   * unless Chrome refused or a frame was seen.
+   */
   async attach(spec: HelperCdpAttachSpec): Promise<HelperCdpAttachValue> {
     const { tabId } = spec;
     // A detach report in flight for this tab goes out before anything this attach makes.
@@ -110,63 +145,63 @@ export class CdpRelay {
     const tab = await currentTab(this.platform, tabId);
     if (this.attached.has(tabId)) return { url: tab.url, removedFrames: [] };
     const epoch = this.epoch;
-    let removedFrames: string[] = [];
-    try {
-      await this.platform.chrome.debuggerAttach(tabId);
-    } catch (error) {
-      if (isForeignFrameRefusal(error)) {
-        removedFrames = await this.stripAndAttach(tabId, messageOf(error), epoch);
-      } else if (!(await this.reclaim(tabId))) {
-        throw new CommandError("refused", messageOf(error));
-      }
-    }
-    if (this.epoch !== epoch) {
-      // The socket closed meanwhile and `detachAll` has run: nobody is driving, so no debugging bar.
-      await this.platform.chrome.debuggerDetach(tabId).catch((error: unknown) => {
-        console.warn("prifly Helper: could not detach tab", tabId, messageOf(error));
-      });
-      throw interrupted();
-    }
-    this.attached.add(tabId);
-    return { url: tab.url, removedFrames };
-  }
-
-  /**
-   * Chrome refused because another extension's iframe is in the tab: take those iframes out and
-   * attach, again if one was put back meanwhile, at most `MAX_STRIP_ROUNDS` times. On success the
-   * tab is attached (the caller records it); the answer is the ids of the extensions removed.
-   */
-  private async stripAndAttach(tabId: number, firstRefusal: string, epoch: number): Promise<string[]> {
+    const attempt: { detachedBy: string | null } = { detachedBy: null };
+    this.attempts.set(tabId, attempt);
     const removed = new Set<string>();
     const ids = (): string[] | undefined => (removed.size > 0 ? [...removed] : undefined);
-    let refusal = firstRefusal;
-    for (let round = 1; round <= MAX_STRIP_ROUNDS; round++) {
-      let found: string[];
-      try {
-        found = await this.platform.chrome.removeForeignFrames(tabId);
-      } catch {
-        // No script can run here (another extension's own page, a chrome:// page): Chrome's refusal stands.
-        throw new CommandError("refused", firstRefusal, ids());
-      }
-      for (const id of found) removed.add(id);
-      if (this.epoch !== epoch) throw interrupted();
-      try {
-        await this.platform.chrome.debuggerAttach(tabId);
-        // A frame put back at once can still be loading when Chrome checks: it accepts the attach
-        // and then fails every command. Look once more (look only) before calling the tab attached.
-        const back = await this.platform.chrome.foreignFrames(tabId).catch(() => []);
-        if (back.length === 0) return [...removed];
+    let refusal = DEFAULT_REFUSAL;
+    try {
+      for (let round = 0; round <= MAX_STRIP_ROUNDS; round++) {
+        if (round > 0) {
+          if (round > 1) await sleep(this.platform.clock, STRIP_PAUSE_MS);
+          let found: string[] | typeof TIMED_OUT;
+          try {
+            found = await this.bounded(this.platform.chrome.removeForeignFrames(tabId));
+          } catch {
+            found = TIMED_OUT;
+          }
+          // No script can run here (another extension's own page, a chrome:// page) or it hangs: Chrome's refusal stands.
+          if (found === TIMED_OUT) throw new CommandError("refused", refusal, ids());
+          for (const id of found) removed.add(id);
+          if (this.epoch !== epoch) throw interrupted();
+        }
+        let attached = false;
+        attempt.detachedBy = null; // what an earlier round's own detach may have reported
+        try {
+          await this.platform.chrome.debuggerAttach(tabId);
+          attached = true;
+        } catch (error) {
+          if (isForeignFrameRefusal(error)) refusal = messageOf(error);
+          else if (await this.reclaim(tabId)) attached = true;
+          else throw new CommandError("refused", messageOf(error), ids());
+        }
+        if (!attached) continue;
+        const back = await this.lookForFrames(tabId);
+        if (this.epoch !== epoch) {
+          // The socket closed meanwhile and `detachAll` has run: nobody is driving, so no debugging bar.
+          await this.platform.chrome.debuggerDetach(tabId).catch(() => undefined);
+          throw interrupted();
+        }
         for (const id of back) removed.add(id);
-        await this.platform.chrome.debuggerDetach(tabId).catch(() => undefined);
-        refusal = firstRefusal;
-      } catch (error) {
-        refusal = messageOf(error);
-        if (!isForeignFrameRefusal(error)) throw new CommandError("refused", refusal, ids());
+        const reason = attempt.detachedBy;
+        if (reason !== null) {
+          // Chrome ended the session while we were checking: it is not attached, whatever the look saw.
+          attempt.detachedBy = null;
+          if (reason !== "target_closed") {
+            throw new CommandError("refused", `Chrome detached the debugger while attaching (${reason}).`, ids());
+          }
+          await currentTab(this.platform, tabId);
+        } else if (back.length === 0) {
+          this.attached.add(tabId);
+          return { url: tab.url, removedFrames: [...removed] };
+        } else {
+          await this.platform.chrome.debuggerDetach(tabId).catch(() => undefined);
+        }
       }
-      if (round < MAX_STRIP_ROUNDS) await sleep(this.platform.clock, STRIP_PAUSE_MS);
-      if (this.epoch !== epoch) throw interrupted();
+      throw new CommandError("refused", refusal, [...removed]);
+    } finally {
+      if (this.attempts.get(tabId) === attempt) this.attempts.delete(tabId);
     }
-    throw new CommandError("refused", refusal, [...removed]);
   }
 
   /**

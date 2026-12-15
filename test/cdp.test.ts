@@ -343,9 +343,93 @@ describe("another extension's frame", () => {
     ctx.chrome.frameComesBack.set(20, 1);
     ctx.chrome.acceptDespiteFrames.set(20, 1);
     await command(ctx, "a1", "cdpAttach", { tabId: 20 });
-    await ctx.clock.advance(100);
+    await ctx.clock.advance(300);
     expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { removedFrames: ["manager"] } });
     expect(ctx.chrome.debugged.has(20)).toBe(true);
+  });
+
+  test("the first attach accepted while a frame is still loading: found, detached, stripped, attached again", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager"]);
+    ctx.chrome.acceptDespiteFrames.set(20, 1);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { removedFrames: ["manager"] } });
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 20", "detach 20", "attach 20"]);
+    expect(ctx.chrome.debugged.has(20)).toBe(true);
+  });
+
+  test("a detach while attach is still checking (target_closed, tab open) is another round, and sends no frame", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager"]);
+    ctx.chrome.acceptDespiteFrames.set(20, 1);
+    ctx.chrome.beforeLook = async () => ctx.chrome.emitDebuggerDetach(20, "target_closed");
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { removedFrames: ["manager"] } });
+    expect(ctx.chrome.debugged.has(20)).toBe(true);
+    expect(ctx.socket().of("cdpDetached")).toEqual([]);
+  });
+
+  test("a detach while attach is still checking: the reader's cancel is refused and not attached again", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.beforeLook = async () => ctx.chrome.emitDebuggerDetach(20, "canceled_by_user");
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: false, error: { kind: "refused" } });
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 20"]);
+    expect(ctx.socket().of("cdpDetached")).toEqual([]);
+  });
+
+  test("a detach while attach is still checking, and the tab gone, is a tab error", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.beforeLook = async () => {
+      ctx.chrome.tabs = [];
+      ctx.chrome.emitDebuggerDetach(20, "target_closed");
+    };
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: false, error: { kind: "tab" } });
+    expect(ctx.socket().of("cdpDetached")).toEqual([]);
+  });
+
+  test("a look that hangs after the attach sees no frame, after a second", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.hangScripts.add(20);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    expect(ctx.socket().of("result").some((each) => each.commandId === "a1")).toBe(false);
+    await ctx.clock.advance(1_000);
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { removedFrames: [] } });
+  });
+
+  test("a removal that hangs ends refused with Chrome's text, after a second", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager"]);
+    ctx.chrome.hangScripts.add(20);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    await ctx.clock.advance(1_000);
+    expect(resultOf(ctx, "a1")).toEqual({
+      type: "result",
+      commandId: "a1",
+      ok: false,
+      error: { kind: "refused", message: REFUSAL },
+    });
+  });
+
+  test("a detach lookup that hangs reports Chrome's reason after a second, and never blocks a later attach", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 20);
+    ctx.chrome.hangScripts.add(20);
+    ctx.chrome.emitDebuggerDetach(20, "target_closed");
+    await settle();
+    expect(ctx.socket().of("cdpDetached")).toEqual([]);
+    await ctx.clock.advance(1_000);
+    expect(ctx.socket().of("cdpDetached")).toEqual([{ type: "cdpDetached", tabId: 20, reason: "target_closed" }]);
+    await command(ctx, "a2", "cdpAttach", { tabId: 20 });
+    await ctx.clock.advance(1_000);
+    expect(resultOf(ctx, "a2").ok).toBe(true);
   });
 
   test("a tab without a frame is never altered, and an attached one answers []", async () => {

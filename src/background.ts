@@ -65,6 +65,8 @@ async function framesOf(tabId: number, remove: boolean): Promise<string[]> {
   const results = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     world: "ISOLATED",
+    // Not at document_idle: a page that never finishes loading would hold the script for ever.
+    injectImmediately: true,
     func: foreignFramesInPage,
     args: [chrome.runtime.id, remove],
   });
