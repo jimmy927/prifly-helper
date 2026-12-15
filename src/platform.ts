@@ -19,6 +19,18 @@ export type TabInfo = {
   active: boolean;
 };
 
+/** A tab of a normal window, as `tabs` lists it. */
+export type ListedTab = {
+  id: number;
+  windowId: number;
+  /** Position in its window. */
+  index: number;
+  title: string;
+  /** "" when Chrome gives none. */
+  url: string;
+  active: boolean;
+};
+
 export type InjectionResult = { result?: unknown; error?: string };
 
 export type SessionRule = {
@@ -58,6 +70,23 @@ export type ChromeApi = {
   tabsActivate(tabId: number): Promise<void>;
   /** A PNG data URL of the window's visible tab. */
   captureVisibleTab(windowId: number): Promise<string>;
+  /** Every tab of every normal window, in any order, and the id of the focused window (null when none is normal). */
+  tabsListNormal(): Promise<{ tabs: ListedTab[]; focusedWindowId: number | null }>;
+  /** `chrome.debugger.attach({tabId}, "1.3")`; rejects with Chrome's text. */
+  debuggerAttach(tabId: number): Promise<void>;
+  /** Rejects when the tab is not attached by this extension. */
+  debuggerDetach(tabId: number): Promise<void>;
+  /** `sessionId` absent targets the tab itself; rejects with Chrome's `lastError` text. */
+  debuggerSend(
+    target: { tabId: number; sessionId?: string },
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown>;
+  /** Registered once, when the client is made; `source.sessionId` is absent for the tab's own target. */
+  onDebuggerEvent(
+    listener: (source: { tabId?: number; sessionId?: string }, method: string, params?: object) => void,
+  ): void;
+  onDebuggerDetach(listener: (source: { tabId?: number }, reason: string) => void): void;
   sessionRules(): Promise<{ id: number }[]>;
   updateSessionRules(change: { addRules?: SessionRule[]; removeRuleIds?: number[] }): Promise<void>;
   cookies(url: string, name: string): Promise<{ name: string; value: string }[]>;

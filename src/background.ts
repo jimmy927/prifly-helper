@@ -12,7 +12,7 @@ import { z } from "zod";
 import { HelperClient } from "./client";
 import { messageOf } from "./commands/common";
 import type { PopupReply, PopupRequest } from "./messages";
-import { type ChromeApi, type Platform, realClock, type TabInfo } from "./platform";
+import { type ChromeApi, type ListedTab, type Platform, realClock, type TabInfo } from "./platform";
 import { reloadIfManifestStale } from "./stale-manifest";
 
 const KEEPALIVE = "prifly-helper-keepalive";
@@ -88,6 +88,27 @@ const realChrome: ChromeApi = {
     await chrome.tabs.update(tabId, { active: true });
   },
   captureVisibleTab: (windowId) => chrome.tabs.captureVisibleTab(windowId, { format: "png" }),
+  tabsListNormal: async () => {
+    const tabs: ListedTab[] = [];
+    for (const tab of await chrome.tabs.query({ windowType: "normal" })) {
+      if (tab.id === undefined) continue;
+      tabs.push({
+        id: tab.id,
+        windowId: tab.windowId,
+        index: tab.index,
+        title: tab.title ?? "",
+        url: tab.url ?? tab.pendingUrl ?? "",
+        active: tab.active,
+      });
+    }
+    const windows = await chrome.windows.getAll({ windowTypes: ["normal"] });
+    return { tabs, focusedWindowId: windows.find((win) => win.focused)?.id ?? null };
+  },
+  debuggerAttach: (tabId) => chrome.debugger.attach({ tabId }, "1.3"),
+  debuggerDetach: (tabId) => chrome.debugger.detach({ tabId }),
+  debuggerSend: (target, method, params) => chrome.debugger.sendCommand(target, method, params),
+  onDebuggerEvent: (listener) => chrome.debugger.onEvent.addListener(listener),
+  onDebuggerDetach: (listener) => chrome.debugger.onDetach.addListener(listener),
   sessionRules: () => chrome.declarativeNetRequest.getSessionRules(),
   updateSessionRules: (change) =>
     chrome.declarativeNetRequest.updateSessionRules(

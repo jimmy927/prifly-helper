@@ -1,0 +1,275 @@
+import { describe, expect, test } from "bun:test";
+import { FIRST_RETRY_MS, HelperClient } from "../src/client";
+import type { HelperResult } from "../src/protocol";
+import { fakePlatform, settle } from "./fakes";
+
+const PAIRING = { deviceId: "dev-1", token: "tok-1" };
+
+async function welcomed() {
+  const fake = fakePlatform();
+  fake.chrome.local.data.pairing = PAIRING;
+  const client = new HelperClient(fake.platform);
+  await client.start();
+  fake.socket().accept();
+  await settle();
+  fake.socket().receive({ type: "welcome", deviceId: PAIRING.deviceId, name: "Chrome 141" });
+  await settle();
+  return { ...fake, client };
+}
+
+type Ctx = Awaited<ReturnType<typeof welcomed>>;
+
+async function command(ctx: Ctx, id: string, kind: string, spec: Record<string, unknown>) {
+  ctx.socket().receive({ type: "command", id, kind, spec, timeoutMs: 5_000 });
+  await settle();
+}
+
+function resultOf(ctx: Ctx, id: string): HelperResult {
+  const result = ctx.socket().of("result").find((each) => each.commandId === id);
+  if (result === undefined) throw new Error(`no result for ${id}`);
+  return result;
+}
+
+function openTab(ctx: Ctx, id: number, url = "https://example.com/") {
+  ctx.chrome.tabs.push({ id, url, status: "complete", windowId: 1, active: true });
+}
+
+async function attached(ctx: Ctx, tabId: number) {
+  openTab(ctx, tabId);
+  await command(ctx, `attach-${tabId}`, "cdpAttach", { tabId });
+  expect(resultOf(ctx, `attach-${tabId}`).ok).toBe(true);
+}
+
+describe("tabs", () => {
+  test("lists every normal window's tabs in window then index order", async () => {
+    const ctx = await welcomed();
+    ctx.chrome.listedTabs = [
+      { id: 5, windowId: 2, index: 1, title: "Two b", url: "https://b.example/", active: false },
+      { id: 3, windowId: 1, index: 1, title: "One b", url: "https://a.example/b", active: true },
+      { id: 6, windowId: 2, index: 0, title: "Two a", url: "", active: true },
+      { id: 2, windowId: 1, index: 0, title: "One a", url: "https://a.example/", active: false },
+    ];
+    ctx.chrome.focusedWindowId = 2;
+    await command(ctx, "t1", "tabs", {});
+    expect(resultOf(ctx, "t1")).toEqual({
+      type: "result",
+      commandId: "t1",
+      ok: true,
+      value: {
+        tabs: [
+          { tabId: 2, windowId: 1, title: "One a", url: "https://a.example/", active: false, focusedWindow: false },
+          { tabId: 3, windowId: 1, title: "One b", url: "https://a.example/b", active: true, focusedWindow: false },
+          { tabId: 6, windowId: 2, title: "Two a", url: "", active: true, focusedWindow: true },
+          { tabId: 5, windowId: 2, title: "Two b", url: "https://b.example/", active: false, focusedWindow: true },
+        ],
+      },
+    });
+  });
+});
+
+describe("cdpAttach and cdpDetach", () => {
+  test("attaches, answers the tab's url, and attaching again succeeds with the same value", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 10, "https://example.com/page");
+    await command(ctx, "a1", "cdpAttach", { tabId: 10 });
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { url: "https://example.com/page" } });
+    await command(ctx, "a2", "cdpAttach", { tabId: 10 });
+    expect(resultOf(ctx, "a2")).toMatchObject({ ok: true, value: { url: "https://example.com/page" } });
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 10"]);
+  });
+
+  test("a chrome:// page is refused with Chrome's text", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 11, "chrome://settings/");
+    await command(ctx, "a1", "cdpAttach", { tabId: 11 });
+    expect(resultOf(ctx, "a1")).toMatchObject({
+      ok: false,
+      error: { kind: "refused", message: "Cannot access a chrome:// URL" },
+    });
+  });
+
+  test("a tab another debugger holds is refused", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 12);
+    ctx.chrome.heldByOthers.add(12);
+    await command(ctx, "a1", "cdpAttach", { tabId: 12 });
+    expect(resultOf(ctx, "a1")).toMatchObject({
+      ok: false,
+      error: { kind: "refused", message: "Another debugger is already attached to the tab with id: 12." },
+    });
+  });
+
+  test("a closed tab is a tab error", async () => {
+    const ctx = await welcomed();
+    await command(ctx, "a1", "cdpAttach", { tabId: 404 });
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: false, error: { kind: "tab" } });
+    expect(ctx.chrome.debuggerCalls).toEqual([]);
+  });
+
+  test("an attachment this extension kept through a worker restart is taken over", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 13);
+    ctx.chrome.debugged.add(13);
+    await command(ctx, "a1", "cdpAttach", { tabId: 13 });
+    expect(resultOf(ctx, "a1").ok).toBe(true);
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 13", "detach 13", "attach 13"]);
+  });
+
+  test("detach lets go; detaching a tab that is not attached succeeds", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    await command(ctx, "d1", "cdpDetach", { tabId: 10 });
+    expect(resultOf(ctx, "d1")).toMatchObject({ ok: true, value: {} });
+    expect(ctx.chrome.debugged.has(10)).toBe(false);
+    await command(ctx, "d2", "cdpDetach", { tabId: 10 });
+    expect(resultOf(ctx, "d2")).toMatchObject({ ok: true, value: {} });
+    expect(ctx.chrome.debuggerCalls.filter((call) => call.startsWith("detach"))).toEqual(["detach 10"]);
+  });
+});
+
+describe("cdpSend", () => {
+  test("sends to the tab itself without a sessionId, and to a child session with one", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    ctx.chrome.onDebuggerSend = async (_target, method) => ({ echoed: method });
+    await command(ctx, "s1", "cdpSend", { tabId: 10, sessionId: null, method: "Page.enable", params: {} });
+    await command(ctx, "s2", "cdpSend", {
+      tabId: 10,
+      sessionId: "child-1",
+      method: "Runtime.evaluate",
+      params: { expression: "1+1" },
+    });
+    expect(ctx.chrome.debuggerSent).toEqual([
+      { target: { tabId: 10 }, method: "Page.enable", params: {} },
+      { target: { tabId: 10, sessionId: "child-1" }, method: "Runtime.evaluate", params: { expression: "1+1" } },
+    ]);
+    expect("sessionId" in (ctx.chrome.debuggerSent[0]?.target ?? {})).toBe(false);
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: true, value: { result: { echoed: "Page.enable" } } });
+    expect(resultOf(ctx, "s2")).toMatchObject({ ok: true, value: { result: { echoed: "Runtime.evaluate" } } });
+  });
+
+  test("a failing command is a cdp error carrying Chrome's text verbatim", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    const text = '{"code":-32000,"message":"No node with given id found"}';
+    ctx.chrome.onDebuggerSend = async () => {
+      throw new Error(text);
+    };
+    await command(ctx, "s1", "cdpSend", { tabId: 10, sessionId: null, method: "DOM.describeNode", params: {} });
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp", message: text } });
+  });
+
+  test("a tab this Helper is not attached to is a cdp error", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 10);
+    await command(ctx, "s1", "cdpSend", { tabId: 10, sessionId: null, method: "Page.enable", params: {} });
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
+    expect(ctx.chrome.debuggerSent).toEqual([]);
+  });
+
+  test("several are in flight at once: the second answers while the first is still open", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    let releaseFirst: (value: unknown) => void = () => undefined;
+    ctx.chrome.onDebuggerSend = (_target, method) =>
+      method === "Slow.first" ? new Promise((resolve) => (releaseFirst = resolve)) : Promise.resolve({ method });
+    await command(ctx, "first", "cdpSend", { tabId: 10, sessionId: null, method: "Slow.first", params: {} });
+    await command(ctx, "second", "cdpSend", { tabId: 10, sessionId: null, method: "Fast.second", params: {} });
+    await command(ctx, "third", "cdpSend", { tabId: 10, sessionId: "kid", method: "Fast.third", params: {} });
+    expect(ctx.chrome.debuggerSent.map((sent) => sent.method)).toEqual(["Slow.first", "Fast.second", "Fast.third"]);
+    expect(ctx.socket().of("result").map((each) => each.commandId)).toEqual(["attach-10", "second", "third"]);
+    releaseFirst({ done: true });
+    await settle();
+    expect(resultOf(ctx, "first")).toMatchObject({ ok: true, value: { result: { done: true } } });
+  });
+
+  test("none of the cdp commands waits on user scripts", async () => {
+    const ctx = await welcomed();
+    ctx.chrome.scriptsAllowed = false;
+    ctx.chrome.listedTabs = [{ id: 10, windowId: 1, index: 0, title: "t", url: "https://example.com/", active: true }];
+    openTab(ctx, 10);
+    await command(ctx, "t", "tabs", {});
+    await command(ctx, "a", "cdpAttach", { tabId: 10 });
+    await command(ctx, "s", "cdpSend", { tabId: 10, sessionId: null, method: "Page.enable", params: {} });
+    await command(ctx, "d", "cdpDetach", { tabId: 10 });
+    for (const id of ["t", "a", "s", "d"]) expect(resultOf(ctx, id).ok).toBe(true);
+    // A `run` command is still refused the same way, so the check is real.
+    await command(ctx, "r", "run", { tabId: 10, code: "1", world: "USER_SCRIPT", sites: ["https://example.com/*"] });
+    expect(resultOf(ctx, "r")).toMatchObject({ ok: false, error: { kind: "no-user-scripts" } });
+  });
+});
+
+describe("events and detaches", () => {
+  test("every event and detach of an attached tab goes out as a frame, in order", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    ctx.chrome.emitDebuggerEvent({ tabId: 10 }, "Page.loadEventFired", { timestamp: 1 });
+    ctx.chrome.emitDebuggerEvent({ tabId: 10, sessionId: "kid" }, "Network.requestWillBeSent", { requestId: "r" });
+    ctx.chrome.emitDebuggerEvent({ tabId: 10 }, "Page.frameStoppedLoading");
+    ctx.chrome.emitDebuggerDetach(10, "canceled_by_user");
+    expect(ctx.socket().sent.filter((frame) => frame.type === "cdpEvent" || frame.type === "cdpDetached")).toEqual([
+      { type: "cdpEvent", tabId: 10, sessionId: null, method: "Page.loadEventFired", params: { timestamp: 1 } },
+      { type: "cdpEvent", tabId: 10, sessionId: "kid", method: "Network.requestWillBeSent", params: { requestId: "r" } },
+      { type: "cdpEvent", tabId: 10, sessionId: null, method: "Page.frameStoppedLoading", params: {} },
+      { type: "cdpDetached", tabId: 10, reason: "canceled_by_user" },
+    ]);
+  });
+
+  test("a detach removes the tab: later events are dropped and a send is a cdp error", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    ctx.chrome.emitDebuggerDetach(10, "target_closed");
+    ctx.chrome.emitDebuggerEvent({ tabId: 10 }, "Page.late", {});
+    ctx.chrome.emitDebuggerDetach(10, "target_closed");
+    expect(ctx.socket().of("cdpDetached")).toHaveLength(1);
+    expect(ctx.socket().of("cdpEvent")).toEqual([]);
+    await command(ctx, "s1", "cdpSend", { tabId: 10, sessionId: null, method: "Page.enable", params: {} });
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
+  });
+
+  test("events of a tab this Helper did not attach are not forwarded", async () => {
+    const ctx = await welcomed();
+    ctx.chrome.emitDebuggerEvent({ tabId: 77 }, "Page.loadEventFired", {});
+    ctx.chrome.emitDebuggerDetach(77, "target_closed");
+    expect(ctx.socket().of("cdpEvent")).toEqual([]);
+    expect(ctx.socket().of("cdpDetached")).toEqual([]);
+  });
+
+  test("while the socket is down events are dropped, never kept for the reconnect", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    ctx.socket().drop();
+    await settle();
+    ctx.chrome.emitDebuggerEvent({ tabId: 10 }, "Page.during", {});
+    await ctx.clock.advance(FIRST_RETRY_MS);
+    ctx.socket().accept();
+    ctx.socket().receive({ type: "welcome", deviceId: PAIRING.deviceId, name: "Chrome 141" });
+    await settle();
+    expect(ctx.socket().of("cdpEvent")).toEqual([]);
+  });
+});
+
+describe("socket close", () => {
+  test("every attached tab is detached when the socket drops", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    await attached(ctx, 11);
+    ctx.socket().drop();
+    await settle();
+    expect([...ctx.chrome.debugged]).toEqual([]);
+    expect(ctx.chrome.debuggerCalls.filter((call) => call.startsWith("detach")).sort()).toEqual(["detach 10", "detach 11"]);
+  });
+
+  test("a socket the client replaces detaches them too, and the tab must be attached again", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 10);
+    await ctx.client.retry();
+    await settle();
+    expect(ctx.chrome.debugged.has(10)).toBe(false);
+    ctx.socket().accept();
+    ctx.socket().receive({ type: "welcome", deviceId: PAIRING.deviceId, name: "Chrome 141" });
+    await settle();
+    await command(ctx, "s1", "cdpSend", { tabId: 10, sessionId: null, method: "Page.enable", params: {} });
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
+  });
+});

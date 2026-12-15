@@ -25,7 +25,16 @@ export const HELPER_ROUTE = "/helper";
 
 // ---------------------------------------------------------------- commands
 
-export const HELPER_COMMAND_KINDS = ["fetch", "tab", "run", "screenshot"] as const;
+export const HELPER_COMMAND_KINDS = [
+  "fetch",
+  "tab",
+  "run",
+  "screenshot",
+  "tabs",
+  "cdpAttach",
+  "cdpSend",
+  "cdpDetach",
+] as const;
 export const HelperCommandKind = z.enum(HELPER_COMMAND_KINDS);
 export type HelperCommandKind = z.infer<typeof HelperCommandKind>;
 
@@ -131,6 +140,51 @@ export const HelperScreenshotValue = z.strictObject({
 });
 export type HelperScreenshotValue = z.infer<typeof HelperScreenshotValue>;
 
+/** Every normal window's tabs, for the reader to pick one to read and drive. */
+export const HelperTabsSpec = z.strictObject({});
+export type HelperTabsSpec = z.infer<typeof HelperTabsSpec>;
+
+export const HelperTabsValue = z.strictObject({
+  tabs: z.array(
+    z.strictObject({
+      tabId: z.number().int(),
+      windowId: z.number().int(),
+      title: z.string(),
+      /** "" when Chrome gives none. */
+      url: z.string(),
+      active: z.boolean(),
+      focusedWindow: z.boolean(),
+    }),
+  ),
+});
+export type HelperTabsValue = z.infer<typeof HelperTabsValue>;
+
+/** Attach `chrome.debugger` (CDP 1.3) to one of the reader's own tabs. Attached already: succeeds. */
+export const HelperCdpAttachSpec = z.strictObject({ tabId: z.number().int() });
+export type HelperCdpAttachSpec = z.infer<typeof HelperCdpAttachSpec>;
+
+export const HelperCdpAttachValue = z.strictObject({ url: z.string() });
+export type HelperCdpAttachValue = z.infer<typeof HelperCdpAttachValue>;
+
+/** One CDP command on an attached tab; `sessionId` null is the tab's own target, a string a child session. */
+export const HelperCdpSendSpec = z.strictObject({
+  tabId: z.number().int(),
+  sessionId: z.string().nullable(),
+  method: z.string().min(1),
+  params: z.record(z.string(), z.unknown()),
+});
+export type HelperCdpSendSpec = z.infer<typeof HelperCdpSendSpec>;
+
+export const HelperCdpSendValue = z.strictObject({ result: z.unknown() });
+export type HelperCdpSendValue = z.infer<typeof HelperCdpSendValue>;
+
+/** Detach from a tab. Not attached: succeeds. */
+export const HelperCdpDetachSpec = z.strictObject({ tabId: z.number().int() });
+export type HelperCdpDetachSpec = z.infer<typeof HelperCdpDetachSpec>;
+
+export const HelperCdpDetachValue = z.strictObject({});
+export type HelperCdpDetachValue = z.infer<typeof HelperCdpDetachValue>;
+
 // ----------------------------------------------------------------- errors
 
 export const HELPER_ERROR_KINDS = [
@@ -140,6 +194,7 @@ export const HELPER_ERROR_KINDS = [
   "tab",
   "script",
   "refused",
+  "cdp",
   "interrupted",
   "other",
 ] as const;
@@ -195,17 +250,44 @@ export const HelperStatusFrame = z.strictObject({
 });
 export type HelperStatusFrame = z.infer<typeof HelperStatusFrame>;
 
+export const HelperCdpEvent = z.strictObject({
+  type: z.literal("cdpEvent"),
+  tabId: z.number().int(),
+  sessionId: z.string().nullable(), // source.sessionId, null for the tab's own target
+  method: z.string(),
+  params: z.unknown(),
+});
+export type HelperCdpEvent = z.infer<typeof HelperCdpEvent>;
+
+export const HelperCdpDetached = z.strictObject({
+  type: z.literal("cdpDetached"),
+  tabId: z.number().int(),
+  /** chrome.debugger.onDetach's reason: "target_closed" | "canceled_by_user", or another string Chrome adds. */
+  reason: z.string(),
+});
+export type HelperCdpDetached = z.infer<typeof HelperCdpDetached>;
+
 export const HelperInMsg = z.discriminatedUnion("type", [
   HelperHello,
   HelperPair,
   HelperResult,
   HelperPong,
   HelperStatusFrame,
+  HelperCdpEvent,
+  HelperCdpDetached,
 ]);
 export type HelperInMsg = z.infer<typeof HelperInMsg>;
 
 /** Every `type` the host reads; any other is ignored and logged. */
-export const HELPER_IN_TYPES: readonly string[] = ["hello", "pair", "result", "pong", "status"];
+export const HELPER_IN_TYPES: readonly string[] = [
+  "hello",
+  "pair",
+  "result",
+  "pong",
+  "status",
+  "cdpEvent",
+  "cdpDetached",
+];
 
 // ------------------------------------------------------ host to extension
 
@@ -254,6 +336,10 @@ export const HelperCommand = z.union([
   commandFrame("tab", HelperTabSpec),
   commandFrame("run", HelperRunSpec),
   commandFrame("screenshot", HelperScreenshotSpec),
+  commandFrame("tabs", HelperTabsSpec),
+  commandFrame("cdpAttach", HelperCdpAttachSpec),
+  commandFrame("cdpSend", HelperCdpSendSpec),
+  commandFrame("cdpDetach", HelperCdpDetachSpec),
 ]);
 export type HelperCommand = z.infer<typeof HelperCommand>;
 

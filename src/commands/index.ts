@@ -2,6 +2,7 @@
 
 import type { Platform } from "../platform";
 import type { HelperCommand, HelperResultError } from "../protocol";
+import type { CdpRelay } from "./cdp";
 import { CommandError, messageOf } from "./common";
 import { runFetch } from "./fetch";
 import { runRun } from "./run";
@@ -10,8 +11,16 @@ import { runTab } from "./tab";
 
 export type Outcome = { ok: true; value: unknown } | { ok: false; error: HelperResultError };
 
-function dispatch(platform: Platform, command: HelperCommand, deadline: number): Promise<unknown> {
+function dispatch(platform: Platform, cdp: CdpRelay, command: HelperCommand, deadline: number): Promise<unknown> {
   switch (command.kind) {
+    case "tabs":
+      return cdp.tabs();
+    case "cdpAttach":
+      return cdp.attach(command.spec);
+    case "cdpSend":
+      return cdp.send(command.spec);
+    case "cdpDetach":
+      return cdp.detach(command.spec);
     case "fetch":
       return runFetch(platform, command.spec, deadline);
     case "tab":
@@ -23,7 +32,7 @@ function dispatch(platform: Platform, command: HelperCommand, deadline: number):
   }
 }
 
-export async function runCommand(platform: Platform, command: HelperCommand): Promise<Outcome> {
+export async function runCommand(platform: Platform, cdp: CdpRelay, command: HelperCommand): Promise<Outcome> {
   const deadline = platform.clock.now() + command.timeoutMs;
   let cancel: () => void = () => undefined;
   const timedOut = new Promise<never>((_, reject) => {
@@ -32,7 +41,7 @@ export async function runCommand(platform: Platform, command: HelperCommand): Pr
     );
   });
   try {
-    const value = await Promise.race([dispatch(platform, command, deadline), timedOut]);
+    const value = await Promise.race([dispatch(platform, cdp, command, deadline), timedOut]);
     return { ok: true, value };
   } catch (error) {
     if (error instanceof CommandError) {

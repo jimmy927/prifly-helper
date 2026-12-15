@@ -17,6 +17,7 @@
  */
 
 import { runCommand } from "./commands";
+import { CdpRelay } from "./commands/cdp";
 import { messageOf } from "./commands/common";
 import { type Platform, SOCKET_OPEN, type SocketLike } from "./platform";
 import {
@@ -50,9 +51,12 @@ export class HelperClient {
   private readonly running = new Set<string>();
   private started: Promise<void> | null = null;
   private view: View;
+  /** The tabs prifly drives through `chrome.debugger`; its events go out only on an open socket. */
+  private readonly cdp: CdpRelay;
 
   constructor(platform: Platform) {
     this.platform = platform;
+    this.cdp = new CdpRelay(platform, (frame) => void this.send(frame));
     this.store = new HelperStore(platform.chrome.local);
     this.view = {
       connection: "connecting",
@@ -169,7 +173,10 @@ export class HelperClient {
     this.cancelRetry = null;
     const old = this.socket;
     this.socket = null;
-    if (old !== null) old.close(1000, "reconnecting");
+    if (old !== null) {
+      old.close(1000, "reconnecting");
+      void this.cdp.detachAll();
+    }
     this.patch({ connection: "connecting", welcomed: false });
     let socket: SocketLike;
     try {
@@ -201,6 +208,7 @@ export class HelperClient {
       // A socket this client already replaced: its close changes nothing.
       if (this.socket !== socket) return;
       this.socket = null;
+      void this.cdp.detachAll();
       this.patch({
         connection: opened ? "connecting" : "unreachable",
         welcomed: false,
@@ -362,7 +370,7 @@ export class HelperClient {
     try {
       await this.store.updateOutbox(id, { state: "running", at: this.platform.clock.now() });
       if (command.kind === "run") this.recheckUserScripts();
-      const outcome = await runCommand(this.platform, command);
+      const outcome = await runCommand(this.platform, this.cdp, command);
       await this.finish(
         id,
         outcome.ok

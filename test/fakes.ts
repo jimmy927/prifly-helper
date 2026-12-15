@@ -4,6 +4,7 @@ import type {
   ChromeApi,
   Clock,
   InjectionResult,
+  ListedTab,
   Platform,
   SessionRule,
   SocketLike,
@@ -154,6 +155,26 @@ export class FakeChrome implements ChromeApi {
   onExecute: (injection: { tabId: number; code: string; world: string }) => Promise<InjectionResult[]> =
     async () => [{ result: 42 }];
   activated: number[] = [];
+  /** What `tabs` lists: the tabs of the normal windows, in any order. */
+  listedTabs: ListedTab[] = [];
+  focusedWindowId: number | null = null;
+
+  // ---- chrome.debugger
+  /** Tabs this extension is attached to. */
+  debugged = new Set<number>();
+  /** Tabs another debugger or DevTools holds. */
+  heldByOthers = new Set<number>();
+  debuggerCalls: string[] = [];
+  /** Every `sendCommand`, as the extension made it. */
+  debuggerSent: { target: { tabId: number; sessionId?: string }; method: string; params: unknown }[] = [];
+  /** What `sendCommand` answers; the default answers `{}`. */
+  onDebuggerSend: (
+    target: { tabId: number; sessionId?: string },
+    method: string,
+    params: Record<string, unknown>,
+  ) => Promise<unknown> = async () => ({});
+  private eventListeners: ((source: { tabId?: number; sessionId?: string }, method: string, params?: object) => void)[] = [];
+  private detachListeners: ((source: { tabId?: number }, reason: string) => void)[] = [];
 
   extensionVersion(): string {
     return "0.1.0";
@@ -208,6 +229,56 @@ export class FakeChrome implements ChromeApi {
   async captureVisibleTab(windowId: number): Promise<string> {
     if (!this.tabs.some((tab) => tab.windowId === windowId && tab.active)) throw new Error("no visible tab");
     return `data:image/png;base64,${TINY_PNG_BASE64}`;
+  }
+
+  async tabsListNormal(): Promise<{ tabs: ListedTab[]; focusedWindowId: number | null }> {
+    return { tabs: this.listedTabs.map((tab) => ({ ...tab })), focusedWindowId: this.focusedWindowId };
+  }
+
+  async debuggerAttach(tabId: number): Promise<void> {
+    this.debuggerCalls.push(`attach ${tabId}`);
+    const tab = this.tabs.find((each) => each.id === tabId);
+    if (tab === undefined) throw new Error(`No tab with id: ${tabId}.`);
+    if (tab.url.startsWith("chrome://")) throw new Error(`Cannot access a chrome:// URL`);
+    if (this.heldByOthers.has(tabId) || this.debugged.has(tabId)) {
+      throw new Error(`Another debugger is already attached to the tab with id: ${tabId}.`);
+    }
+    this.debugged.add(tabId);
+  }
+
+  async debuggerDetach(tabId: number): Promise<void> {
+    this.debuggerCalls.push(`detach ${tabId}`);
+    if (!this.debugged.delete(tabId)) throw new Error(`Debugger is not attached to the tab with id: ${tabId}.`);
+  }
+
+  async debuggerSend(
+    target: { tabId: number; sessionId?: string },
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    this.debuggerSent.push({ target, method, params });
+    return this.onDebuggerSend(target, method, params);
+  }
+
+  onDebuggerEvent(
+    listener: (source: { tabId?: number; sessionId?: string }, method: string, params?: object) => void,
+  ): void {
+    this.eventListeners.push(listener);
+  }
+
+  onDebuggerDetach(listener: (source: { tabId?: number }, reason: string) => void): void {
+    this.detachListeners.push(listener);
+  }
+
+  /** Chrome says a CDP event came from a tab (or one of its child sessions). */
+  emitDebuggerEvent(source: { tabId?: number; sessionId?: string }, method: string, params?: object): void {
+    for (const listener of this.eventListeners) listener(source, method, params);
+  }
+
+  /** Chrome ended the session: the tab closed, or the reader clicked Cancel on the bar. */
+  emitDebuggerDetach(tabId: number, reason: string): void {
+    this.debugged.delete(tabId);
+    for (const listener of this.detachListeners) listener({ tabId }, reason);
   }
 
   async sessionRules(): Promise<{ id: number }[]> {

@@ -2,7 +2,7 @@
 
 The Chrome/Edge extension (Manifest V3) that lets prifly's plugins use your own signed-in browser:
 fetch with your cookies, find or open a tab, run a plugin's code in a tab of a site it declared,
-and take a screenshot. It knows no site itself; the plugins send their requests and code as data,
+take a screenshot, and let a prifly session read and drive a tab you pick. It knows no site itself; the plugins send their requests and code as data,
 and prifly queues and paces them. It talks only to prifly on this machine
 (`ws://127.0.0.1:4201/helper`), once paired.
 
@@ -22,6 +22,16 @@ each one off as it sees it done:
 
 The popup then shows whether the Helper is connected, paired but waiting for prifly to start, or
 missing Allow User Scripts.
+
+## Permissions
+
+- `debugger`: lets a prifly session read and drive one tab you pick (Chrome DevTools Protocol over
+  `chrome.debugger`). While a tab is attached Chrome shows its "started debugging this browser" bar;
+  the Helper detaches every tab when its connection to prifly closes.
+- `tabs` and `<all_urls>`: find, open and list tabs, and fetch with your cookies.
+- `cookies`, `declarativeNetRequestWithHostAccess`: the `fetch` command's cookie values and request headers.
+- `userScripts`: run a plugin's code in a tab (needs Allow User Scripts on the Details page).
+- `storage`, `alarms`: keep the pairing and the outbox, and wake the Helper to reconnect.
 
 ## Extension id
 
