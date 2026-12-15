@@ -87,6 +87,14 @@ export type ChromeApi = {
     listener: (source: { tabId?: number; sessionId?: string }, method: string, params?: object) => void,
   ): void;
   onDebuggerDetach(listener: (source: { tabId?: number }, reason: string) => void): void;
+  /**
+   * The ids of the other extensions' iframes in the tab (top document and every frame, shadow roots
+   * included), one entry per iframe. Rejects where no script can run (a chrome:// page, another
+   * extension's own page).
+   */
+  foreignFrames(tabId: number): Promise<string[]>;
+  /** The same, taking each of those iframe elements out of the page; answers the ids it removed. */
+  removeForeignFrames(tabId: number): Promise<string[]>;
   sessionRules(): Promise<{ id: number }[]>;
   updateSessionRules(change: { addRules?: SessionRule[]; removeRuleIds?: number[] }): Promise<void>;
   cookies(url: string, name: string): Promise<{ name: string; value: string }[]>;

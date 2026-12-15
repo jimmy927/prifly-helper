@@ -163,7 +163,7 @@ export type HelperTabsValue = z.infer<typeof HelperTabsValue>;
 export const HelperCdpAttachSpec = z.strictObject({ tabId: z.number().int() });
 export type HelperCdpAttachSpec = z.infer<typeof HelperCdpAttachSpec>;
 
-export const HelperCdpAttachValue = z.strictObject({ url: z.string() });
+export const HelperCdpAttachValue = z.strictObject({ url: z.string(), removedFrames: z.array(z.string()).default([]) });
 export type HelperCdpAttachValue = z.infer<typeof HelperCdpAttachValue>;
 
 /** One CDP command on an attached tab; `sessionId` null is the tab's own target, a string a child session. */
@@ -204,6 +204,7 @@ export type HelperErrorKind = (typeof HELPER_ERROR_KINDS)[number];
 export const HelperResultError = z.strictObject({
   kind: readEnum(HELPER_ERROR_KINDS, "other"),
   message: z.string().default(""),
+  extensionIds: z.array(z.string()).optional(),
 });
 export type HelperResultError = z.infer<typeof HelperResultError>;
 
@@ -262,7 +263,7 @@ export type HelperCdpEvent = z.infer<typeof HelperCdpEvent>;
 export const HelperCdpDetached = z.strictObject({
   type: z.literal("cdpDetached"),
   tabId: z.number().int(),
-  /** chrome.debugger.onDetach's reason: "target_closed" | "canceled_by_user", or another string Chrome adds. */
+  /** chrome.debugger.onDetach's reason: "target_closed" | "canceled_by_user" | "extension_frame", or another string Chrome adds. */
   reason: z.string(),
 });
 export type HelperCdpDetached = z.infer<typeof HelperCdpDetached>;

@@ -30,6 +30,10 @@ missing Allow User Scripts.
   the Helper detaches every tab when its connection to prifly closes.
 - `tabs` and `<all_urls>`: find, open and list tabs, and fetch with your cookies.
 - `cookies`, `declarativeNetRequestWithHostAccess`: the `fetch` command's cookie values and request headers.
+- `scripting`: some pages hold another extension's frame (a password manager's popup beside a login
+  field), and Chrome then refuses to attach to the tab. Only in that case the Helper looks for those
+  frames in the tab and removes them, so prifly can attach; it removes nothing otherwise and touches
+  nothing but the frame itself, and it never touches its own pages. Reloading the page brings the frames back.
 - `userScripts`: run a plugin's code in a tab (needs Allow User Scripts on the Details page).
 - `storage`, `alarms`: keep the pairing and the outbox, and wake the Helper to reconnect.
 

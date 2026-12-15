@@ -11,6 +11,7 @@
 import { z } from "zod";
 import { HelperClient } from "./client";
 import { messageOf } from "./commands/common";
+import { foreignFramesInPage } from "./frames";
 import type { PopupReply, PopupRequest } from "./messages";
 import { type ChromeApi, type ListedTab, type Platform, realClock, type TabInfo } from "./platform";
 import { reloadIfManifestStale } from "./stale-manifest";
@@ -59,6 +60,16 @@ const OS_NAMES: Record<string, string> = {
   openbsd: "OpenBSD",
   fuchsia: "Fuchsia",
 };
+
+async function framesOf(tabId: number, remove: boolean): Promise<string[]> {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    world: "ISOLATED",
+    func: foreignFramesInPage,
+    args: [chrome.runtime.id, remove],
+  });
+  return results.flatMap((each) => (Array.isArray(each.result) ? (each.result as string[]) : []));
+}
 
 const realChrome: ChromeApi = {
   local: chrome.storage.local,
@@ -109,6 +120,8 @@ const realChrome: ChromeApi = {
   debuggerSend: (target, method, params) => chrome.debugger.sendCommand(target, method, params),
   onDebuggerEvent: (listener) => chrome.debugger.onEvent.addListener(listener),
   onDebuggerDetach: (listener) => chrome.debugger.onDetach.addListener(listener),
+  foreignFrames: (tabId) => framesOf(tabId, false),
+  removeForeignFrames: (tabId) => framesOf(tabId, true),
   sessionRules: () => chrome.declarativeNetRequest.getSessionRules(),
   updateSessionRules: (change) =>
     chrome.declarativeNetRequest.updateSessionRules(

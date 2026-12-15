@@ -221,6 +221,7 @@ describe("events and detaches", () => {
     ctx.chrome.emitDebuggerDetach(10, "target_closed");
     ctx.chrome.emitDebuggerEvent({ tabId: 10 }, "Page.late", {});
     ctx.chrome.emitDebuggerDetach(10, "target_closed");
+    await settle();
     expect(ctx.socket().of("cdpDetached")).toHaveLength(1);
     expect(ctx.socket().of("cdpEvent")).toEqual([]);
     await command(ctx, "s1", "cdpSend", { tabId: 10, sessionId: null, method: "Page.enable", params: {} });
@@ -271,5 +272,201 @@ describe("socket close", () => {
     await settle();
     await command(ctx, "s1", "cdpSend", { tabId: 10, sessionId: null, method: "Page.enable", params: {} });
     expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
+  });
+});
+
+const REFUSAL = "Cannot access a chrome-extension:// URL of different extension";
+
+describe("another extension's frame", () => {
+  test("a frame in the page is removed, then the tab attaches and names the extension", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager"]);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { url: "https://example.com/", removedFrames: ["manager"] } });
+    expect(ctx.chrome.foreignFrameIds.get(20)).toBeUndefined();
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 20", "attach 20"]);
+    await command(ctx, "s1", "cdpSend", { tabId: 20, sessionId: null, method: "Page.enable", params: {} });
+    expect(resultOf(ctx, "s1").ok).toBe(true);
+  });
+
+  test("a frame that comes back once is removed again and the ids are unique", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager", "other"]);
+    ctx.chrome.frameComesBack.set(20, 1);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    await ctx.clock.advance(100);
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: true, value: { removedFrames: ["manager", "other"] } });
+    expect(ctx.chrome.removedFrameCalls).toBe(2);
+  });
+
+  test("a frame that always comes back ends refused with the ids after 5 rounds", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 20);
+    ctx.chrome.foreignFrameIds.set(20, ["manager"]);
+    ctx.chrome.frameComesBack.set(20, Infinity);
+    await command(ctx, "a1", "cdpAttach", { tabId: 20 });
+    await ctx.clock.advance(1_000);
+    expect(resultOf(ctx, "a1")).toEqual({
+      type: "result",
+      commandId: "a1",
+      ok: false,
+      error: { kind: "refused", message: REFUSAL, extensionIds: ["manager"] },
+    });
+    expect(ctx.chrome.removedFrameCalls).toBe(5);
+    expect(ctx.chrome.debugged.has(20)).toBe(false);
+    await command(ctx, "s1", "cdpSend", { tabId: 20, sessionId: null, method: "Page.enable", params: {} });
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
+  });
+
+  test("a tab without a frame is never altered, and an attached one answers []", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 21);
+    expect(resultOf(ctx, "attach-21")).toMatchObject({ value: { removedFrames: [] } });
+    await command(ctx, "again", "cdpAttach", { tabId: 21 });
+    expect(resultOf(ctx, "again")).toMatchObject({ ok: true, value: { removedFrames: [] } });
+    expect(ctx.chrome.removedFrameCalls).toBe(0);
+  });
+
+  test("a different refusal removes nothing", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 22);
+    ctx.chrome.heldByOthers.add(22);
+    ctx.chrome.foreignFrameIds.set(22, ["manager"]);
+    await command(ctx, "a1", "cdpAttach", { tabId: 22 });
+    // Chrome's fake names the frame first, so this one is the frame refusal; a held tab without one follows.
+    ctx.chrome.foreignFrameIds.delete(22);
+    openTab(ctx, 23);
+    ctx.chrome.heldByOthers.add(23);
+    ctx.chrome.removedFrameCalls = 0;
+    await command(ctx, "a2", "cdpAttach", { tabId: 23 });
+    expect(resultOf(ctx, "a2")).toMatchObject({ ok: false, error: { kind: "refused" } });
+    expect(resultOf(ctx, "a2").ok === false && resultOf(ctx, "a2")).not.toHaveProperty("error.extensionIds");
+    expect(ctx.chrome.removedFrameCalls).toBe(0);
+  });
+
+  test("a tab of another extension's own page, or where no script can run, is refused with Chrome's text", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 24, "chrome-extension://other/page.html");
+    ctx.chrome.scriptsBlocked.add(24);
+    await command(ctx, "a1", "cdpAttach", { tabId: 24 });
+    expect(resultOf(ctx, "a1")).toEqual({
+      type: "result",
+      commandId: "a1",
+      ok: false,
+      error: { kind: "refused", message: REFUSAL },
+    });
+  });
+
+  test("a frame added while attached: extension_frame, and a send afterwards is a cdp error", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 25);
+    ctx.chrome.foreignFrameIds.set(25, ["manager"]);
+    ctx.chrome.emitDebuggerDetach(25, "target_closed");
+    await command(ctx, "s1", "cdpSend", { tabId: 25, sessionId: null, method: "Page.enable", params: {} });
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
+    expect(ctx.socket().of("cdpDetached")).toEqual([{ type: "cdpDetached", tabId: 25, reason: "extension_frame" }]);
+    // Looking removes nothing.
+    expect(ctx.chrome.foreignFrameIds.get(25)).toEqual(["manager"]);
+    await command(ctx, "a2", "cdpAttach", { tabId: 25 });
+    expect(resultOf(ctx, "a2")).toMatchObject({ ok: true, value: { removedFrames: ["manager"] } });
+  });
+
+  test("target_closed with the tab open and no frame stays Chrome's reason", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 26);
+    ctx.chrome.emitDebuggerDetach(26, "target_closed");
+    await settle();
+    expect(ctx.socket().of("cdpDetached")).toEqual([{ type: "cdpDetached", tabId: 26, reason: "target_closed" }]);
+  });
+
+  test("target_closed with the tab really closed, or the lookup failing, is target_closed", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 27);
+    await attached(ctx, 28);
+    ctx.chrome.foreignFrameIds.set(27, ["manager"]);
+    ctx.chrome.tabs = ctx.chrome.tabs.filter((tab) => tab.id !== 27);
+    ctx.chrome.scriptsBlocked.add(28);
+    ctx.chrome.emitDebuggerDetach(27, "target_closed");
+    ctx.chrome.emitDebuggerDetach(28, "target_closed");
+    await settle();
+    expect(ctx.socket().of("cdpDetached")).toEqual([
+      { type: "cdpDetached", tabId: 27, reason: "target_closed" },
+      { type: "cdpDetached", tabId: 28, reason: "target_closed" },
+    ]);
+  });
+
+  test("other reasons go out synchronously", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 29);
+    ctx.chrome.emitDebuggerDetach(29, "canceled_by_user");
+    expect(ctx.socket().of("cdpDetached")).toEqual([{ type: "cdpDetached", tabId: 29, reason: "canceled_by_user" }]);
+  });
+
+  test("an attach waits for the detach report of its tab: cdpDetached lands before the attach it precedes", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 30);
+    let release: () => void = () => undefined;
+    ctx.chrome.gateTabsGet = () => new Promise<void>((resolve) => (release = resolve));
+    ctx.chrome.emitDebuggerDetach(30, "target_closed");
+    await command(ctx, "a2", "cdpAttach", { tabId: 30 });
+    expect(ctx.socket().of("cdpDetached")).toEqual([]);
+    expect(ctx.socket().of("result").map((each) => each.commandId)).toEqual(["attach-30"]);
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 30"]);
+    release();
+    await settle();
+    const order = ctx.socket().sent.filter((frame) => frame.type === "cdpDetached" || frame.type === "result");
+    expect(order.map((frame) => (frame.type === "result" ? frame.commandId : frame.type))).toEqual([
+      "attach-30",
+      "cdpDetached",
+      "a2",
+    ]);
+    expect(resultOf(ctx, "a2").ok).toBe(true);
+  });
+
+  test("the socket closing while an attach strips frames leaves the tab detached and the command interrupted", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 31);
+    ctx.chrome.foreignFrameIds.set(31, ["manager"]);
+    let release: () => void = () => undefined;
+    ctx.chrome.gateRemoveFrames = () => new Promise<void>((resolve) => (release = resolve));
+    await command(ctx, "a1", "cdpAttach", { tabId: 31 });
+    ctx.socket().drop();
+    await settle();
+    release();
+    await settle();
+    expect(ctx.chrome.debugged.has(31)).toBe(false);
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 31"]);
+    // The answer was saved: the next welcome delivers it.
+    await ctx.clock.advance(FIRST_RETRY_MS);
+    ctx.socket().accept();
+    ctx.socket().receive({ type: "welcome", deviceId: PAIRING.deviceId, name: "Chrome 141" });
+    await settle();
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: false, error: { kind: "interrupted" } });
+    await command(ctx, "s1", "cdpSend", { tabId: 31, sessionId: null, method: "Page.enable", params: {} });
+    expect(resultOf(ctx, "s1")).toMatchObject({ ok: false, error: { kind: "cdp" } });
+  });
+
+  test("the socket closing after the stripped frames, before Chrome's attach returns, detaches the tab too", async () => {
+    const ctx = await welcomed();
+    openTab(ctx, 32);
+    ctx.chrome.foreignFrameIds.set(32, ["manager"]);
+    let drop = false;
+    const realRemove = ctx.chrome.removeForeignFrames.bind(ctx.chrome);
+    ctx.chrome.removeForeignFrames = async (tabId) => {
+      const ids = await realRemove(tabId);
+      drop = true;
+      return ids;
+    };
+    const realAttach = ctx.chrome.debuggerAttach.bind(ctx.chrome);
+    ctx.chrome.debuggerAttach = async (tabId) => {
+      await realAttach(tabId);
+      if (drop) ctx.socket().drop();
+    };
+    await command(ctx, "a1", "cdpAttach", { tabId: 32 });
+    await settle();
+    expect(ctx.chrome.debugged.has(32)).toBe(false);
+    expect(ctx.chrome.debuggerCalls.at(-1)).toBe("detach 32");
   });
 });

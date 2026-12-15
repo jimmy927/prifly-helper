@@ -45,7 +45,14 @@ export async function runCommand(platform: Platform, cdp: CdpRelay, command: Hel
     return { ok: true, value };
   } catch (error) {
     if (error instanceof CommandError) {
-      return { ok: false, error: { kind: error.kind, message: error.message } };
+      return {
+        ok: false,
+        error: {
+          kind: error.kind,
+          message: error.message,
+          ...(error.extensionIds === undefined ? {} : { extensionIds: error.extensionIds }),
+        },
+      };
     }
     return { ok: false, error: { kind: "other", message: messageOf(error) } };
   } finally {

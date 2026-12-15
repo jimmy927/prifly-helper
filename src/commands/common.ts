@@ -7,11 +7,14 @@ import type { HelperErrorKind } from "../protocol";
 /** A command's failure, as the result frame reports it. */
 export class CommandError extends Error {
   readonly kind: HelperErrorKind;
+  /** Extensions whose iframes keep a tab from being attached. */
+  readonly extensionIds: string[] | undefined;
 
-  constructor(kind: HelperErrorKind, message: string) {
+  constructor(kind: HelperErrorKind, message: string, extensionIds?: string[]) {
     super(message);
     this.name = "CommandError";
     this.kind = kind;
+    this.extensionIds = extensionIds;
   }
 }
 

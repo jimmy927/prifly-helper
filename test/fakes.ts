@@ -173,6 +173,17 @@ export class FakeChrome implements ChromeApi {
     method: string,
     params: Record<string, unknown>,
   ) => Promise<unknown> = async () => ({});
+  /** Other extensions' iframes per tab (their extension ids): Chrome refuses to attach while there are any. */
+  foreignFrameIds = new Map<number, string[]>();
+  /** How many times a removed frame is put back at once (Infinity: always). */
+  frameComesBack = new Map<number, number>();
+  /** Tabs where no script can run. */
+  scriptsBlocked = new Set<number>();
+  removedFrameCalls = 0;
+  /** Held once at the start of the next `tabsGet`, to stop an answer midway. */
+  gateTabsGet: (() => Promise<void>) | null = null;
+  /** Held at the start of every `removeForeignFrames`. */
+  gateRemoveFrames: (() => Promise<void>) | null = null;
   private eventListeners: ((source: { tabId?: number; sessionId?: string }, method: string, params?: object) => void)[] = [];
   private detachListeners: ((source: { tabId?: number }, reason: string) => void)[] = [];
 
@@ -207,6 +218,9 @@ export class FakeChrome implements ChromeApi {
   }
 
   async tabsGet(tabId: number): Promise<TabInfo> {
+    const gate = this.gateTabsGet;
+    this.gateTabsGet = null;
+    if (gate !== null) await gate();
     const tab = this.tabs.find((each) => each.id === tabId);
     if (tab === undefined) throw new Error(`No tab with id: ${tabId}.`);
     return { ...tab };
@@ -240,6 +254,9 @@ export class FakeChrome implements ChromeApi {
     const tab = this.tabs.find((each) => each.id === tabId);
     if (tab === undefined) throw new Error(`No tab with id: ${tabId}.`);
     if (tab.url.startsWith("chrome://")) throw new Error(`Cannot access a chrome:// URL`);
+    if (tab.url.startsWith("chrome-extension://") || (this.foreignFrameIds.get(tabId)?.length ?? 0) > 0) {
+      throw new Error("Cannot access a chrome-extension:// URL of different extension");
+    }
     if (this.heldByOthers.has(tabId) || this.debugged.has(tabId)) {
       throw new Error(`Another debugger is already attached to the tab with id: ${tabId}.`);
     }
@@ -279,6 +296,21 @@ export class FakeChrome implements ChromeApi {
   emitDebuggerDetach(tabId: number, reason: string): void {
     this.debugged.delete(tabId);
     for (const listener of this.detachListeners) listener({ tabId }, reason);
+  }
+
+  async foreignFrames(tabId: number): Promise<string[]> {
+    if (this.scriptsBlocked.has(tabId)) throw new Error("Cannot access contents of the page.");
+    return [...(this.foreignFrameIds.get(tabId) ?? [])];
+  }
+
+  async removeForeignFrames(tabId: number): Promise<string[]> {
+    if (this.gateRemoveFrames !== null) await this.gateRemoveFrames();
+    this.removedFrameCalls++;
+    const ids = await this.foreignFrames(tabId);
+    const back = this.frameComesBack.get(tabId) ?? 0;
+    if (back > 0) this.frameComesBack.set(tabId, back - 1);
+    else this.foreignFrameIds.delete(tabId);
+    return ids;
   }
 
   async sessionRules(): Promise<{ id: number }[]> {
