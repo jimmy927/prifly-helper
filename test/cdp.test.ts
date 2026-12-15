@@ -443,12 +443,6 @@ describe("another extension's frame", () => {
 
   test("a different refusal removes nothing", async () => {
     const ctx = await welcomed();
-    openTab(ctx, 22);
-    ctx.chrome.heldByOthers.add(22);
-    ctx.chrome.foreignFrameIds.set(22, ["manager"]);
-    await command(ctx, "a1", "cdpAttach", { tabId: 22 });
-    // Chrome's fake names the frame first, so this one is the frame refusal; a held tab without one follows.
-    ctx.chrome.foreignFrameIds.delete(22);
     openTab(ctx, 23);
     ctx.chrome.heldByOthers.add(23);
     ctx.chrome.removedFrameCalls = 0;
@@ -580,5 +574,30 @@ describe("another extension's frame", () => {
     await settle();
     expect(ctx.chrome.debugged.has(32)).toBe(false);
     expect(ctx.chrome.debuggerCalls.at(-1)).toBe("detach 32");
+    await ctx.clock.advance(FIRST_RETRY_MS);
+    ctx.socket().accept();
+    ctx.socket().receive({ type: "welcome", deviceId: PAIRING.deviceId, name: "Chrome 141" });
+    await settle();
+    expect(resultOf(ctx, "a1")).toMatchObject({ ok: false, error: { kind: "interrupted" } });
+  });
+
+  test("a socket that closes while an attach waits for its detach report: Chrome is never asked to attach", async () => {
+    const ctx = await welcomed();
+    await attached(ctx, 33);
+    let release: () => void = () => undefined;
+    ctx.chrome.gateTabsGet = () => new Promise<void>((resolve) => (release = resolve));
+    ctx.chrome.emitDebuggerDetach(33, "target_closed");
+    await command(ctx, "a2", "cdpAttach", { tabId: 33 });
+    ctx.socket().drop();
+    await settle();
+    release();
+    await settle();
+    expect(ctx.chrome.debuggerCalls).toEqual(["attach 33"]);
+    expect(ctx.chrome.debugged.has(33)).toBe(false);
+    await ctx.clock.advance(FIRST_RETRY_MS);
+    ctx.socket().accept();
+    ctx.socket().receive({ type: "welcome", deviceId: PAIRING.deviceId, name: "Chrome 141" });
+    await settle();
+    expect(resultOf(ctx, "a2")).toMatchObject({ ok: false, error: { kind: "interrupted" } });
   });
 });

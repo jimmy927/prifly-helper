@@ -140,11 +140,13 @@ export class CdpRelay {
    */
   async attach(spec: HelperCdpAttachSpec): Promise<HelperCdpAttachValue> {
     const { tabId } = spec;
+    // Before any wait: a socket that closes while this attach waits must still be seen.
+    const epoch = this.epoch;
     // A detach report in flight for this tab goes out before anything this attach makes.
     await this.pendingReports.get(tabId);
     const tab = await currentTab(this.platform, tabId);
+    if (this.epoch !== epoch) throw interrupted();
     if (this.attached.has(tabId)) return { url: tab.url, removedFrames: [] };
-    const epoch = this.epoch;
     const attempt: { detachedBy: string | null } = { detachedBy: null };
     this.attempts.set(tabId, attempt);
     const removed = new Set<string>();
@@ -182,7 +184,6 @@ export class CdpRelay {
           await this.platform.chrome.debuggerDetach(tabId).catch(() => undefined);
           throw interrupted();
         }
-        for (const id of back) removed.add(id);
         const reason = attempt.detachedBy;
         if (reason !== null) {
           // Chrome ended the session while we were checking: it is not attached, whatever the look saw.

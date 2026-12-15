@@ -19,7 +19,7 @@ export function foreignFramesInPage(ownId: string, remove: boolean): string[] {
   const found: string[] = [];
   const walk = (root: ParentNode): void => {
     for (const element of Array.from(root.querySelectorAll("*"))) {
-      if (element.tagName === "IFRAME") {
+      if (element.localName === "iframe") {
         let id = "";
         try {
           const url = new URL((element as HTMLIFrameElement).src);

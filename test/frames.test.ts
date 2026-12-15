@@ -6,6 +6,10 @@ class FakeHTMLElement {
   removed = false;
   shadow: FakeRoot | null = null;
   constructor(readonly tagName: string, readonly src = "") {}
+  /** Lowercase in XHTML documents' `tagName`, always in `localName`. */
+  get localName(): string {
+    return this.tagName.toLowerCase();
+  }
   remove(): void {
     this.removed = true;
   }
@@ -13,6 +17,9 @@ class FakeHTMLElement {
 class FakeSvgElement {
   removed = false;
   constructor(readonly tagName: string) {}
+  get localName(): string {
+    return this.tagName.toLowerCase();
+  }
   remove(): void {
     this.removed = true;
   }
